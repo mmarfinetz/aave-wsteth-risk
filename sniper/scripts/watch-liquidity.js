@@ -20,6 +20,12 @@ const THRESHOLD = ethers.parseEther(process.env.THRESHOLD_WETH ?? '5');
 const POLL_SEC = Number(process.env.POLL_SEC ?? '60');
 const MAX_HOURS = Number(process.env.MAX_HOURS ?? '12');
 const LOG = process.env.WATCH_LOG ?? './liquidity-watch.log';
+// A poll that never returns is worse than one that fails: the process stays alive and
+// simply stops working, which is indistinguishable from a quiet market.
+const POLL_TIMEOUT_MS = Number(process.env.POLL_TIMEOUT_MS ?? '30000');
+// Log at least this often even when nothing changes, so staleness is detectable from
+// the log alone rather than by comparing against chain.
+const HEARTBEAT_MS = Number(process.env.HEARTBEAT_MS ?? '600000');
 
 const provider = proxiedProvider(RPC);
 const wallet = ethers.Wallet.createRandom().connect(provider);
@@ -32,6 +38,17 @@ const line = (m) => {
   console.log(s);
   try { fs.appendFileSync(LOG, s + '\n'); } catch { /* log is best effort */ }
 };
+
+/** Reject rather than hang forever if the RPC stops answering. */
+function withTimeout(promise, ms, label) {
+  let timer;
+  return Promise.race([
+    promise.finally(() => clearTimeout(timer)),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    })
+  ]);
+}
 
 /** Current WETH depth of every pool that exists, plus the deepest. */
 async function poll() {
@@ -54,16 +71,18 @@ line(`watch start: ${TOKEN} threshold ${ethers.formatEther(THRESHOLD)} WETH, ` +
 
 let consecutiveFailures = 0;
 let lastSignature = '';
+let lastLogAt = Date.now();
 
 while (Date.now() < deadline) {
   try {
-    const { pools, deepest } = await poll();
+    const { pools, deepest } = await withTimeout(poll(), POLL_TIMEOUT_MS, 'poll');
     consecutiveFailures = 0;
 
     // Only log when something actually changed, so the log stays readable over hours.
     const signature = pools.map((p) => `${p.venue}:${p.weth}`).join('|');
-    if (signature !== lastSignature) {
+    if (signature !== lastSignature || Date.now() - lastLogAt >= HEARTBEAT_MS) {
       lastSignature = signature;
+      lastLogAt = Date.now();
       line(pools.length === 0
         ? 'no pools yet'
         : pools.map((p) => `${p.venue} ${Number(ethers.formatEther(p.weth)).toFixed(4)}`).join('  '));
