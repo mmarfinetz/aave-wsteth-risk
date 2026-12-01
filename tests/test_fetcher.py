@@ -1,28 +1,45 @@
 """Tests for live Aave parameter fetching/parsing logic."""
 
+import copy
+import json
+from pathlib import Path
+
 import pytest
+from eth_abi import decode as abi_decode
+from eth_abi import encode as abi_encode
 
 from data.fetcher import (
+    AAVE_V3_ADDRESSES_PROVIDER,
+    AAVE_V3_POOL,
     CACHE_DIR,
     CURVE_STETH_POOL,
     ERC20_TRANSFER_TOPIC,
     FetchedData,
     HISTORICAL_STRESS_DATES,
+    MULTICALL3_ADDRESS,
     SEL_CURVE_A,
     SEL_CURVE_BALANCES,
     SEL_GET_BASE_VARIABLE_BORROW_RATE_BY_ASSET,
+    SEL_GET_EMODE_CATEGORY_BORROWABLE_BITMAP,
+    SEL_GET_EMODE_CATEGORY_COLLATERAL_BITMAP,
+    SEL_GET_EMODE_CATEGORY_COLLATERAL_CONFIG,
     SEL_GET_EMODE_CATEGORY_DATA,
+    SEL_GET_EMODE_CATEGORY_LABEL,
     SEL_GET_INTEREST_RATE_STRATEGY_ADDRESS,
+    SEL_GET_MAX_YEARLY_GROWTH_RATE_PERCENT,
     SEL_GET_PRICE_ORACLE,
     SEL_GET_RESERVE_CONFIGURATION_DATA,
     SEL_GET_RESERVE_DATA,
+    SEL_GET_SOURCE_OF_ASSET,
     SEL_GET_VARIABLE_RATE_SLOPE1_BY_ASSET,
     SEL_GET_VARIABLE_RATE_SLOPE2_BY_ASSET,
     SEL_OPTIMAL_USAGE_RATIO_BY_ASSET,
+    SEL_MULTICALL3_AGGREGATE3,
     SEL_TOTAL_SUPPLY,
     STRICT_AAVE_REQUIRED_PARAMS,
     STABLECOIN_RESERVES,
     WETH_ADDRESS,
+    WSTETH_ADDRESS,
     _eth_call,
     _fetch_aave_onchain_pool_params,
     _fetch_curve_pool_onchain,
@@ -31,6 +48,7 @@ from data.fetcher import (
     _needs_refresh,
     _parse_gas_hex,
     _rpc_eth_call,
+    _rpc_json_request,
     _save_historical_stress_cache,
     _validate_strict_aave_sources,
     fetch_all,
@@ -40,7 +58,17 @@ from data.fetcher import (
     fetch_steth_supply_apy,
     fetch_weth_adv_onchain,
     fetch_weth_borrow_apy_history,
+    fetch_wsteth_capo_params,
 )
+
+# Pool state recorded on Ethereum mainnet with eth_call (see the file's
+# "_provenance"): block 26,528,942 (Aave V3.2+ eMode bitmaps) and block
+# 20,460,558 (V3.0/3.1 eMode layout).
+AAVE_STATE = json.loads(
+    (Path(__file__).parent / "fixtures" / "aave_v3_emode_state.json").read_text()
+)
+V32_STATE = AAVE_STATE["v3_2_plus"]
+V30_STATE = AAVE_STATE["v3_0_3_1"]
 
 
 def _encode_words(*values: int) -> str:
@@ -74,6 +102,72 @@ def _encode_emode_dynamic_tuple(
     return "0x" + "".join(f"{int(v):064x}" for v in words) + label_word
 
 
+def _reserve_data_response(state: dict, call_data: str) -> str | None:
+    """Pool.getReserveData(asset) with the recorded configuration (word 0) and id (word 7)."""
+    asset = "0x" + call_data[-40:]
+    for reserve in state["reserves"].values():
+        if reserve["address"].lower() == asset.lower():
+            words = [0] * 15
+            words[0] = int(reserve["configuration"], 16)
+            words[7] = int(reserve["id"])
+            return _encode_words(*words)
+    return None
+
+
+def _v32_pool_eth_call(state: dict, *, multicall_ok: bool = True, seen: list | None = None):
+    """eth_call responder serving recorded V3.2+ Pool state, including Multicall3."""
+
+    def fake_eth_call(to_address: str, call_data: str, timeout: int = 15):
+        selector = call_data[2:10]
+        if seen is not None:
+            seen.append((to_address.lower(), selector))
+        if to_address.lower() == MULTICALL3_ADDRESS.lower():
+            if not multicall_ok or selector != SEL_MULTICALL3_AGGREGATE3:
+                return None
+            subcalls = abi_decode(
+                ["(address,bool,bytes)[]"], bytes.fromhex(call_data[10:])
+            )[0]
+            results = []
+            for target, _allow_failure, sub_data in subcalls:
+                raw = fake_eth_call(target, "0x" + bytes(sub_data).hex())
+                results.append((raw is not None, bytes.fromhex(raw[2:]) if raw else b""))
+            return "0x" + abi_encode(["(bool,bytes)[]"], [results]).hex()
+        if to_address.lower() != AAVE_V3_POOL.lower():
+            return None
+        if selector == SEL_GET_RESERVE_DATA:
+            return _reserve_data_response(state, call_data)
+        category = str(int(call_data[10:74], 16)) if len(call_data) >= 74 else ""
+        bitmaps = state["emode_bitmaps"].get(category, ["0x0", "0x0"])
+        if selector == SEL_GET_EMODE_CATEGORY_COLLATERAL_BITMAP:
+            return _encode_words(int(bitmaps[0], 16))
+        if selector == SEL_GET_EMODE_CATEGORY_BORROWABLE_BITMAP:
+            return _encode_words(int(bitmaps[1], 16))
+        config = state["emode_categories"].get(category)
+        if selector == SEL_GET_EMODE_CATEGORY_COLLATERAL_CONFIG and config:
+            return _encode_words(
+                config["ltv"], config["liquidation_threshold"], config["liquidation_bonus"]
+            )
+        if selector == SEL_GET_EMODE_CATEGORY_LABEL and config:
+            return "0x" + abi_encode(["string"], [config["label"]]).hex()
+        return None
+
+    return fake_eth_call
+
+
+def _install_chain(monkeypatch, fake_eth_call) -> None:
+    """Serve both eth_call paths (single calls and the Multicall3 batch) from one fake."""
+    monkeypatch.setattr("data.fetcher._eth_call", fake_eth_call)
+    monkeypatch.setattr("data.fetcher._rpc_eth_call", fake_eth_call)
+
+
+def _logged_sources(data: FetchedData) -> dict[str, str]:
+    return {
+        entry["name"]: entry["source"]
+        for entry in data.params_log
+        if isinstance(entry, dict)
+    }
+
+
 class TestFetcherOnchainParams:
     def test_fetches_live_pool_params_from_eth_calls(self, monkeypatch):
         data = FetchedData()
@@ -89,6 +183,8 @@ class TestFetcherOnchainParams:
             selector = call_data[2:10]
             if selector == SEL_GET_EMODE_CATEGORY_DATA:
                 return _encode_words(9300, 9500, 10100)
+            if selector == SEL_GET_RESERVE_DATA:
+                return _reserve_data_response(V30_STATE, call_data)
             if selector == SEL_GET_PRICE_ORACLE:
                 return _encode_words(int(oracle_addr, 16))
             if selector == SEL_GET_RESERVE_CONFIGURATION_DATA:
@@ -127,6 +223,8 @@ class TestFetcherOnchainParams:
         def fake_eth_call(_to_address: str, call_data: str, timeout: int = 15):
             if call_data[2:10] == SEL_GET_EMODE_CATEGORY_DATA:
                 return _encode_emode_dynamic_tuple(9300, 9500, 10100)
+            if call_data[2:10] == SEL_GET_RESERVE_DATA:
+                return _reserve_data_response(V30_STATE, call_data)
             return None
 
         monkeypatch.setattr("data.fetcher._eth_call", fake_eth_call)
@@ -339,6 +437,7 @@ class TestStrictAaveSourcing:
         monkeypatch.setattr("data.fetcher.fetch_aave_stablecoin_params", lambda _d: False)
         monkeypatch.setattr("data.fetcher.fetch_eth_gas_price", lambda _d: False)
         monkeypatch.setattr("data.fetcher.fetch_wsteth_exchange_rate", lambda _d: False)
+        monkeypatch.setattr("data.fetcher.fetch_wsteth_capo_params", lambda _d: False)
         monkeypatch.setattr("data.fetcher.fetch_steth_eth_price", lambda _d: False)
         monkeypatch.setattr("data.fetcher.fetch_weth_borrow_apy_history", lambda _d: False)
         monkeypatch.setattr("data.fetcher.fetch_steth_supply_apy", lambda _d: False)
@@ -371,6 +470,7 @@ class TestStrictAaveSourcing:
         monkeypatch.setattr("data.fetcher.fetch_weth_adv_onchain", lambda _d: False)
         monkeypatch.setattr("data.fetcher.fetch_eth_gas_price", lambda _d: False)
         monkeypatch.setattr("data.fetcher.fetch_wsteth_exchange_rate", lambda _d: False)
+        monkeypatch.setattr("data.fetcher.fetch_wsteth_capo_params", lambda _d: False)
         monkeypatch.setattr("data.fetcher.fetch_steth_eth_price", lambda _d: False)
         monkeypatch.setattr("data.fetcher.fetch_weth_borrow_apy_history", lambda _d: False)
         monkeypatch.setattr("data.fetcher.fetch_steth_supply_apy", lambda _d: False)
@@ -412,6 +512,7 @@ class TestStrictAaveSourcing:
         )
         monkeypatch.setattr("data.fetcher.fetch_eth_gas_price", lambda _d: False)
         monkeypatch.setattr("data.fetcher.fetch_wsteth_exchange_rate", lambda _d: False)
+        monkeypatch.setattr("data.fetcher.fetch_wsteth_capo_params", lambda _d: False)
         monkeypatch.setattr("data.fetcher.fetch_steth_eth_price", lambda _d: False)
         monkeypatch.setattr("data.fetcher.fetch_weth_borrow_apy_history", lambda _d: False)
         monkeypatch.setattr("data.fetcher.fetch_steth_supply_apy", lambda _d: False)
@@ -516,6 +617,25 @@ class TestRpcFallbackChain:
         result = _rpc_eth_call("0xabc", "0x1234")
         assert result == "0xdeadbeef"
         assert call_log == ["https://my-node.example.com"]
+
+    def test_rpc_json_request_treats_truncated_body_as_failure(self, monkeypatch):
+        import http.client
+
+        class TruncatedResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+            def read(self):
+                raise http.client.IncompleteRead(b"{", 41_000)
+
+        monkeypatch.setattr(
+            "data.fetcher.urllib.request.urlopen",
+            lambda *_a, **_kw: TruncatedResponse(),
+        )
+        assert _rpc_json_request("https://rpc.example", {"id": 1}) is None
 
     def test_eth_call_falls_back_to_etherscan(self, monkeypatch):
         monkeypatch.setattr("data.fetcher._rpc_eth_call", lambda *a, **kw: None)
@@ -679,3 +799,204 @@ class TestHistoricalStressData:
         )
 
         assert fetch_historical_stress_data() == []
+
+
+class TestEModeResolution:
+    """Live loader must use the eMode category a wstETH/WETH loop can enter."""
+
+    def test_v32_scan_uses_emode_category_not_reserve_level(self, monkeypatch):
+        seen: list = []
+        _install_chain(monkeypatch, _v32_pool_eth_call(V32_STATE, seen=seen))
+
+        data = FetchedData()
+        assert _fetch_aave_onchain_pool_params(data)
+
+        # Block 26,528,942: categories 1 and 3 both admit wstETH/WETH at
+        # 9300 / 9500 / 10100; wstETH reserve-level is 7900 / 8200 / 10600.
+        assert data.ltv == pytest.approx(0.93, rel=1e-12)
+        assert data.liquidation_threshold == pytest.approx(0.95, rel=1e-12)
+        assert data.liquidation_bonus == pytest.approx(0.01, rel=1e-12)
+        assert data.emode_category["id"] == 1
+        assert data.emode_category["label"] == "ETH correlated"
+        assert [c["id"] for c in data.emode_category["eligible_categories"]] == [1, 3]
+        sources = _logged_sources(data)
+        assert sources["liquidation_threshold"] == (
+            "Aave V3 Pool getEModeCategoryCollateralConfig(1)"
+        )
+        assert "eligible ids [1, 3]" in sources["emode_category_id"]
+        # The deprecated V3.0/3.1 getter is not used on a V3.2+ pool.
+        assert all(selector != SEL_GET_EMODE_CATEGORY_DATA for _to, selector in seen)
+
+    def test_v32_scan_without_multicall_reads_each_category(self, monkeypatch):
+        _install_chain(monkeypatch, _v32_pool_eth_call(V32_STATE, multicall_ok=False))
+
+        data = FetchedData()
+        assert _fetch_aave_onchain_pool_params(data)
+        assert data.liquidation_threshold == pytest.approx(0.95, rel=1e-12)
+        assert data.emode_category["id"] == 1
+        assert [c["id"] for c in data.emode_category["eligible_categories"]] == [1, 3]
+
+    def test_v32_selects_highest_liquidation_threshold(self, monkeypatch):
+        # Hypothetical governance change: category 3 raised to LT 96 %.
+        state = copy.deepcopy(V32_STATE)
+        state["emode_categories"]["3"]["liquidation_threshold"] = 9600
+        _install_chain(monkeypatch, _v32_pool_eth_call(state))
+
+        data = FetchedData()
+        assert _fetch_aave_onchain_pool_params(data)
+        assert data.emode_category["id"] == 3
+        assert data.liquidation_threshold == pytest.approx(0.96, rel=1e-12)
+        assert _logged_sources(data)["liquidation_threshold"] == (
+            "Aave V3 Pool getEModeCategoryCollateralConfig(3)"
+        )
+
+    def test_no_eligible_category_uses_wsteth_reserve_level(self, monkeypatch):
+        # Hypothetical: wstETH removed from the collateral bitmap of every category.
+        state = copy.deepcopy(V32_STATE)
+        wsteth_bit = 1 << int(state["reserves"]["wstETH"]["id"])
+        for bitmaps in state["emode_bitmaps"].values():
+            bitmaps[0] = hex(int(bitmaps[0], 16) & ~wsteth_bit)
+        _install_chain(monkeypatch, _v32_pool_eth_call(state))
+
+        data = FetchedData()
+        assert _fetch_aave_onchain_pool_params(data)
+        # wstETH reserve configuration at block 26,528,942: 7900 / 8200 / 10600.
+        assert data.ltv == pytest.approx(0.79, rel=1e-12)
+        assert data.liquidation_threshold == pytest.approx(0.82, rel=1e-12)
+        assert data.liquidation_bonus == pytest.approx(0.06, rel=1e-12)
+        assert data.emode_category["id"] == 0
+        assert data.emode_category["eligible_categories"] == []
+        assert _logged_sources(data)["ltv"] == (
+            "Aave V3 Pool getReserveData(wstETH) configuration (eMode 0)"
+        )
+
+    def test_unreadable_membership_never_uses_weth_reserve_params(self, monkeypatch):
+        # Pool getReserveData fails; the WETH reserve configuration (8100 / 8400 /
+        # 10500 at block 26,528,942) is still served by the data provider and
+        # must not be taken as wstETH collateral risk.
+        weth_config = int(V32_STATE["reserves"]["WETH"]["configuration"], 16)
+
+        def fake_eth_call(_to_address: str, call_data: str, timeout: int = 15):
+            if call_data[2:10] == SEL_GET_RESERVE_CONFIGURATION_DATA:
+                return _encode_words(
+                    18,
+                    weth_config & 0xFFFF,
+                    (weth_config >> 16) & 0xFFFF,
+                    (weth_config >> 32) & 0xFFFF,
+                    (weth_config >> 64) & 0xFFFF,
+                    1, 1, 0, 1, 0,
+                )
+            return None
+
+        _install_chain(monkeypatch, fake_eth_call)
+
+        data = FetchedData()
+        assert _fetch_aave_onchain_pool_params(data)  # reserve factor still read
+        assert data.reserve_factor == pytest.approx(0.15, rel=1e-12)
+        sources = _logged_sources(data)
+        assert "ltv" not in sources
+        assert "liquidation_threshold" not in sources
+        assert data.emode_category == {}
+        ok, errors = _validate_strict_aave_sources(data)
+        assert not ok
+        assert "liquidation_threshold: missing live value" in errors
+
+    def test_legacy_pool_reads_category_from_reserve_configuration(self, monkeypatch):
+        # Block 20,460,558: the V3.2+ bitmap getters do not exist yet and both
+        # reserves carry eMode category 1 in configuration bits 168-175.
+        seen: list = []
+
+        def fake_eth_call(_to_address: str, call_data: str, timeout: int = 15):
+            selector = call_data[2:10]
+            seen.append(selector)
+            if selector == SEL_GET_RESERVE_DATA:
+                return _reserve_data_response(V30_STATE, call_data)
+            if selector == SEL_GET_EMODE_CATEGORY_DATA:
+                return V30_STATE["get_emode_category_data_1"]
+            return None
+
+        _install_chain(monkeypatch, fake_eth_call)
+
+        data = FetchedData()
+        assert _fetch_aave_onchain_pool_params(data)
+        assert data.liquidation_threshold == pytest.approx(0.95, rel=1e-12)
+        assert data.emode_category["id"] == 1
+        assert _logged_sources(data)["liquidation_threshold"] == (
+            "Aave V3 Pool getEModeCategoryData(1)"
+        )
+        assert SEL_GET_EMODE_CATEGORY_COLLATERAL_BITMAP in seen
+
+    def test_legacy_pool_without_shared_category_uses_reserve_level(self, monkeypatch):
+        # Hypothetical V3.0/3.1 state: WETH moved out of eMode category 1.
+        state = copy.deepcopy(V30_STATE)
+        weth = state["reserves"]["WETH"]
+        weth["configuration"] = hex(int(weth["configuration"], 16) & ~(0xFF << 168))
+        wsteth_config = int(state["reserves"]["wstETH"]["configuration"], 16)
+
+        def fake_eth_call(_to_address: str, call_data: str, timeout: int = 15):
+            if call_data[2:10] == SEL_GET_RESERVE_DATA:
+                return _reserve_data_response(state, call_data)
+            if call_data[2:10] == SEL_GET_EMODE_CATEGORY_DATA:
+                return state["get_emode_category_data_1"]
+            return None
+
+        _install_chain(monkeypatch, fake_eth_call)
+
+        data = FetchedData()
+        assert _fetch_aave_onchain_pool_params(data)
+        assert data.emode_category["id"] == 0
+        assert data.liquidation_threshold == pytest.approx(
+            ((wsteth_config >> 16) & 0xFFFF) / 10_000.0, rel=1e-12
+        )
+
+
+class TestCapoParams:
+    ORACLE = "0x54586be62e3c3580375ae3723c145253060ca0c2"
+    WSTETH_SOURCE = "0xe1d97bf61901b075e9626c8a2340a7de385861ef"
+
+    def _fake_chain(self, growth_raw):
+        def fake_eth_call(to_address: str, call_data: str, timeout: int = 15):
+            selector = call_data[2:10]
+            if (
+                to_address.lower() == AAVE_V3_ADDRESSES_PROVIDER.lower()
+                and selector == SEL_GET_PRICE_ORACLE
+            ):
+                return _encode_words(int(self.ORACLE, 16))
+            if (
+                to_address.lower() == self.ORACLE
+                and selector == SEL_GET_SOURCE_OF_ASSET
+                and call_data[-40:].lower() == WSTETH_ADDRESS[2:].lower()
+            ):
+                return _encode_words(int(self.WSTETH_SOURCE, 16))
+            if (
+                to_address.lower() == self.WSTETH_SOURCE
+                and selector == SEL_GET_MAX_YEARLY_GROWTH_RATE_PERCENT
+                and growth_raw is not None
+            ):
+                return _encode_words(growth_raw)
+            return None
+
+        return fake_eth_call
+
+    def test_reads_max_growth_from_wsteth_oracle_source(self, monkeypatch):
+        # Block 26,528,942: AaveOracle.getSourceOfAsset(wstETH) = CAPO adapter
+        # 0xe1d9...61ef, getMaxYearlyGrowthRatePercent() = 880 (8.80 %/yr).
+        monkeypatch.setattr("data.fetcher._eth_call", self._fake_chain(880))
+
+        data = FetchedData()
+        assert fetch_wsteth_capo_params(data)
+        assert data.capo_max_growth_annual == pytest.approx(0.088, rel=1e-12)
+        assert data.wsteth_capo_adapter == self.WSTETH_SOURCE
+        sources = _logged_sources(data)
+        assert "getMaxYearlyGrowthRatePercent()" in sources["capo_max_growth_annual"]
+        assert self.WSTETH_SOURCE in sources["capo_max_growth_annual"]
+        assert "getSourceOfAsset(wstETH)" in sources["wsteth_capo_adapter"]
+
+    def test_source_without_capo_getter_is_not_applied(self, monkeypatch):
+        monkeypatch.setattr("data.fetcher._eth_call", self._fake_chain(None))
+
+        data = FetchedData()
+        before = data.capo_max_growth_annual
+        assert not fetch_wsteth_capo_params(data)
+        assert data.capo_max_growth_annual == before
+        assert "capo_max_growth_annual" not in _logged_sources(data)

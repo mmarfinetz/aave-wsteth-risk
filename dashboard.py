@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from config.params import (
+    DEFAULT_CAPO_MAX_GROWTH_ANNUAL,
     DEFAULT_GAS_PRICE_GWEI, EMODE, WETH_RATES, WSTETH, MARKET, CURVE_POOL, SIM_CONFIG,
     VOLATILITY, DEPEG, DEPEG_FEEDBACK, UTILIZATION, WETH_EXECUTION, SPREAD_MODEL, ABM,
     ABMConfig,
@@ -1342,7 +1343,9 @@ class Dashboard:
             if isinstance(utilization_calibration, dict)
             else {}
         )
-        self.capo_max_growth_annual = float(self.params.get("capo_max_growth_annual", 0.0968))
+        self.capo_max_growth_annual = float(
+            self.params.get("capo_max_growth_annual", DEFAULT_CAPO_MAX_GROWTH_ANNUAL)
+        )
         self.exec_depeg_alpha = float(self.params.get("execution_depeg_alpha", 0.55))
         self.exec_depeg_exponent = float(self.params.get("execution_depeg_exponent", 0.75))
         self.exec_exit_pressure_threshold = float(

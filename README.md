@@ -74,13 +74,14 @@ The fetcher reads live state from Aave V3 and related contracts using public RPC
 
 | Data | Contract | Method |
 |---|---|---|
-| eMode LTV / LT / bonus | Aave V3 Pool (`0x8787...`) | `getEModeCategoryData(1)` |
+| eMode LTV / LT / bonus | Aave V3 Pool (`0x8787...`) | V3.2+: scan `getEModeCategoryCollateralBitmap` / `getEModeCategoryBorrowableBitmap` (ids 1-255, one Multicall3 call) for categories with wstETH collateral and WETH borrowable, then `getEModeCategoryCollateralConfig(id)`; V3.0/3.1: category from reserve configuration bits 168-175, then `getEModeCategoryData(id)`. No eligible category: wstETH reserve-level configuration (eMode 0) |
 | WETH reserve factor | PoolDataProvider (`0x7B4E...`) | `getReserveConfigurationData(WETH)` |
 | Rate strategy (base, slope1, slope2, kink) | WETH InterestRateStrategy | `getBaseVariableBorrowRate`, `getVariableRateSlope1/2`, `OPTIMAL_USAGE_RATIO` |
 | WETH supply & borrows | Aave V3 Pool → aToken / debtToken | `getReserveData(WETH)` → `totalSupply()` |
 | wstETH exchange rate | wstETH (`0x7f39...`) | `stEthPerToken()` |
 | wstETH supply APY | Aave V3 Pool | `getReserveData(wstETH)` → `currentLiquidityRate` |
 | Oracle address | PoolAddressesProvider | `getPriceOracle()` |
+| wstETH CAPO max yearly growth | AaveOracle → wstETH source (CAPO adapter) | `getSourceOfAsset(wstETH)` → `getMaxYearlyGrowthRatePercent()` |
 | Curve pool params | Curve stETH/ETH (`0xDC24...`) | `A()`, `balances(0)`, `balances(1)` |
 | Gas price | RPC | `eth_gasPrice` |
 
@@ -713,9 +714,9 @@ This section is the source-of-truth for parameters, where they come from, and ho
 
 | Parameter | Default | How derived / sourced |
 |---|---:|---|
-| `ltv` | `0.93` | On-chain `getEModeCategoryData(1)` via fetcher; fallback default |
-| `liquidation_threshold` | `0.95` | On-chain `getEModeCategoryData(1)`; fallback default |
-| `liquidation_bonus` | `0.01` | On-chain `getEModeCategoryData(1)` bonus bps -> decimal; fallback default |
+| `ltv` | `0.93` | On-chain config of the eMode category a wstETH/WETH loop can enter (highest LT if several; categories 1 and 3 at block 26,528,942); fallback default |
+| `liquidation_threshold` | `0.95` | Same eMode category resolution; fallback default |
+| `liquidation_bonus` | `0.01` | Same eMode category resolution, bonus bps -> decimal; fallback default |
 | `close_factor_normal` | `0.50` | Static Aave V3.3 assumption in config |
 | `close_factor_full` | `1.00` | Static Aave V3.3 assumption in config |
 
@@ -724,9 +725,9 @@ This section is the source-of-truth for parameters, where they come from, and ho
 | Parameter | Default | How derived / sourced |
 |---|---:|---|
 | `base_rate` | `0.0` | On-chain strategy call (RAY -> float) |
-| `slope1` | `0.027` | On-chain strategy call (RAY -> float) |
-| `slope2` | `0.80` | On-chain strategy call (RAY -> float) |
-| `optimal_utilization` | `0.90` | On-chain strategy `OPTIMAL_USAGE_RATIO` (RAY -> float) |
+| `slope1` | `0.021` | On-chain strategy call (RAY -> float); default = value at block 26,528,942 |
+| `slope2` | `0.06` | On-chain strategy call (RAY -> float); default = value at block 26,528,942 |
+| `optimal_utilization` | `0.92` | On-chain strategy optimal usage ratio (RAY -> float); default = value at block 26,528,942 |
 | `reserve_factor` | `0.15` | On-chain reserve config bps -> decimal |
 
 ### `WstETHParams` (`config/params.py`)
@@ -736,6 +737,8 @@ This section is the source-of-truth for parameters, where they come from, and ho
 | `wsteth_steth_rate` | `1.225` | On-chain `stEthPerToken()` / 1e18 |
 | `staking_apy` | `0.025` | Cached staking APY when present, else shared default |
 | `steth_supply_apy` | `0.001` | On-chain Aave `getReserveData(wstETH)` `currentLiquidityRate` |
+
+`capo_max_growth_annual` (params key, fallback `DEFAULT_CAPO_MAX_GROWTH_ANNUAL` = `0.088` in `config/params.py`): on-chain `getMaxYearlyGrowthRatePercent()` of the wstETH CAPO adapter returned by `AaveOracle.getSourceOfAsset(wstETH)` (880 = 8.80 %/yr at block 26,528,942; 9.68 %/yr in 2024-2025). Caps simulated exchange-rate growth in `capo_slashing` mode.
 
 ### `MarketParams` (`config/params.py`)
 

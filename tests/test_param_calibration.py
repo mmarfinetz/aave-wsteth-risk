@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from config.params import (
+    DEFAULT_CAPO_MAX_GROWTH_ANNUAL,
     DepegParams,
     UtilizationParams,
     WETHRateParams,
@@ -288,6 +289,61 @@ def test_load_params_returns_calibrated_tail_fields(monkeypatch):
     assert "governance_shock_prob_annual" in payload
     assert "slashing_severity" in payload
     assert payload["weth_execution"].adv_weth == pytest.approx(fake.adv_weth)
+
+
+def _load_params_with_fetched(monkeypatch, fake):
+    monkeypatch.delenv("CODEX_SANDBOX_NETWORK_DISABLED", raising=False)
+    monkeypatch.setattr("data.fetcher.fetch_all", lambda **_kwargs: fake)
+    monkeypatch.setattr("data.fetcher.fetch_historical_stress_data", lambda: [])
+    monkeypatch.setattr(
+        "data.subgraph_fetcher.fetch_subgraph_cohort_analytics_from_env",
+        _fake_subgraph_analytics,
+    )
+    return load_params(force_refresh=False, strict_aave=True)
+
+
+def test_load_params_passes_onchain_capo_growth(monkeypatch):
+    eth_hist = _synthetic_eth_history()
+    n = len(eth_hist)
+    fake = _fake_fetched_snapshot(
+        steth_hist=_synthetic_steth_history(),
+        eth_hist=eth_hist,
+        borrow_hist=np.linspace(0.02, 0.08, n).tolist(),
+        borrow_ts=np.arange(1_700_000_000, 1_700_000_000 + n * 86400, 86400).tolist(),
+    )
+    # 968 = 9.68 %/yr: the adapter value at blocks 20,460,558 to 23,549,973,
+    # distinct from the 8.80 % fallback so the test shows which one is used.
+    fake.capo_max_growth_annual = 0.0968
+    fake.log_param(
+        "capo_max_growth_annual",
+        0.0968,
+        "Aave wstETH CAPO adapter 0xe1d97bf61901b075e9626c8a2340a7de385861ef "
+        "getMaxYearlyGrowthRatePercent()",
+    )
+
+    payload = _load_params_with_fetched(monkeypatch, fake)
+    assert payload["capo_max_growth_annual"] == pytest.approx(0.0968, rel=1e-12)
+
+
+def test_load_params_warns_and_uses_cited_capo_fallback_without_provenance(
+    monkeypatch, capsys
+):
+    eth_hist = _synthetic_eth_history()
+    n = len(eth_hist)
+    fake = _fake_fetched_snapshot(
+        steth_hist=_synthetic_steth_history(),
+        eth_hist=eth_hist,
+        borrow_hist=np.linspace(0.02, 0.08, n).tolist(),
+        borrow_ts=np.arange(1_700_000_000, 1_700_000_000 + n * 86400, 86400).tolist(),
+    )
+    fake.capo_max_growth_annual = 0.0968  # no params_log entry: not fetched this run
+
+    payload = _load_params_with_fetched(monkeypatch, fake)
+    assert payload["capo_max_growth_annual"] == pytest.approx(
+        DEFAULT_CAPO_MAX_GROWTH_ANNUAL, rel=1e-12
+    )
+    assert DEFAULT_CAPO_MAX_GROWTH_ANNUAL == pytest.approx(0.088, rel=1e-12)
+    assert "Missing on-chain wstETH CAPO max-growth provenance" in capsys.readouterr().out
 
 
 def test_load_params_uses_cache_when_sandbox_network_disabled(monkeypatch):

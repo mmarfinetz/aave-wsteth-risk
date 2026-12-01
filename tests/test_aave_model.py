@@ -3,10 +3,18 @@
 import numpy as np
 import pytest
 
+from config.params import WETHRateParams
 from models.aave_model import InterestRateModel, LiquidationEngine, PoolState
 
 
 class TestInterestRateModel:
+    """
+    Default curve = Aave V3 WETH strategy
+    0x9ec6f08190dea04a54f8afc53db96134e5e3fdfb getInterestRateData(WETH) at
+    Ethereum mainnet block 26,528,942: U_opt 0.92, base 0, slope1 0.021,
+    slope2 0.06.
+    """
+
     def setup_method(self):
         self.model = InterestRateModel()
 
@@ -15,38 +23,50 @@ class TestInterestRateModel:
         assert rate == pytest.approx(0.0, abs=1e-10)
 
     def test_50pct_utilization(self):
-        # Below kink: R = 0 + 0.027 * (0.50 / 0.90) = 0.015
+        # Below kink: R = 0 + 0.021 * (0.50 / 0.92) ≈ 0.0114
         rate = float(self.model.borrow_rate(0.50))
-        assert rate == pytest.approx(0.027 * 0.50 / 0.90, rel=1e-6)
+        assert rate == pytest.approx(0.021 * 0.50 / 0.92, rel=1e-6)
 
     def test_78pct_utilization(self):
-        # Current market: R = 0.027 * (0.78 / 0.90) ≈ 0.0234
+        # R = 0.021 * (0.78 / 0.92) ≈ 0.0178
         rate = float(self.model.borrow_rate(0.78))
-        expected = 0.027 * 0.78 / 0.90
+        expected = 0.021 * 0.78 / 0.92
         assert rate == pytest.approx(expected, rel=1e-6)
 
     def test_optimal_utilization(self):
-        # At kink: R = 0 + 0.027 = 0.027
-        rate = float(self.model.borrow_rate(0.90))
-        assert rate == pytest.approx(0.027, rel=1e-6)
+        # At kink: R = 0 + 0.021 = 0.021
+        rate = float(self.model.borrow_rate(0.92))
+        assert rate == pytest.approx(0.021, rel=1e-6)
 
     def test_95pct_utilization(self):
-        # Above kink: R = 0.027 + 0.80 * (0.95 - 0.90) / (1 - 0.90) = 0.027 + 0.40 = 0.427
+        # Above kink: R = 0.021 + 0.06 * (0.95 - 0.92) / (1 - 0.92) = 0.021 + 0.0225 = 0.0435
         rate = float(self.model.borrow_rate(0.95))
-        expected = 0.027 + 0.80 * (0.05 / 0.10)
+        expected = 0.021 + 0.06 * (0.03 / 0.08)
         assert rate == pytest.approx(expected, rel=1e-6)
 
     def test_100pct_utilization(self):
-        # Max: R = 0.027 + 0.80 = 0.827
+        # Max: R = 0.021 + 0.06 = 0.081
         rate = float(self.model.borrow_rate(1.0))
-        assert rate == pytest.approx(0.827, rel=1e-6)
+        assert rate == pytest.approx(0.081, rel=1e-6)
 
     def test_vectorized(self):
-        utils = np.array([0.0, 0.50, 0.78, 0.90, 0.95, 1.0])
+        utils = np.array([0.0, 0.50, 0.78, 0.92, 0.95, 1.0])
         rates = self.model.borrow_rate(utils)
         assert rates.shape == (6,)
-        assert float(rates[3]) == pytest.approx(0.027, rel=1e-6)
-        assert float(rates[5]) == pytest.approx(0.827, rel=1e-6)
+        assert float(rates[3]) == pytest.approx(0.021, rel=1e-6)
+        assert float(rates[5]) == pytest.approx(0.081, rel=1e-6)
+
+    def test_august_2024_and_july_2025_curve(self):
+        # WETH curve at blocks 20,460,558 (2024-08-05) and 22,930,655
+        # (2025-07-16): U_opt 0.90, slope1 0.027, slope2 0.80.
+        model = InterestRateModel(WETHRateParams(
+            base_rate=0.0, slope1=0.027, slope2=0.80,
+            optimal_utilization=0.90, reserve_factor=0.15,
+        ))
+        assert float(model.borrow_rate(0.50)) == pytest.approx(0.027 * 0.50 / 0.90, rel=1e-6)
+        assert float(model.borrow_rate(0.90)) == pytest.approx(0.027, rel=1e-6)
+        assert float(model.borrow_rate(0.95)) == pytest.approx(0.027 + 0.80 * 0.5, rel=1e-6)
+        assert float(model.borrow_rate(1.0)) == pytest.approx(0.827, rel=1e-6)
 
     def test_supply_rate(self):
         # supply = borrow * utilization * (1 - reserve_factor)

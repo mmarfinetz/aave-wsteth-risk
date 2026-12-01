@@ -13,6 +13,7 @@ Fallback: timestamped JSON cache with stale-data warnings.
 """
 
 import copy
+import http.client
 import json
 import os
 import time
@@ -25,7 +26,15 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from config.params import DEFAULT_GAS_PRICE_GWEI
+from eth_abi import decode as abi_decode
+from eth_abi import encode as abi_encode
+from eth_abi.exceptions import DecodingError
+
+from config.params import (
+    DEFAULT_CAPO_MAX_GROWTH_ANNUAL,
+    DEFAULT_GAS_PRICE_GWEI,
+    WETHRateParams,
+)
 
 CACHE_DIR = Path(__file__).parent / "cache"
 CACHE_FILE = CACHE_DIR / "params_cache.json"
@@ -62,7 +71,13 @@ STABLECOIN_RESERVES = {
         "decimals": 18,
     },
 }
-ETH_CORRELATED_EMODE_CATEGORY = 1
+# eMode category ids are uint8 and id 0 means "no eMode", so every possible
+# category lies in 1..255 (Aave V3 Pool setEModeCategory(uint8, ...)).
+MAX_EMODE_CATEGORY_ID = 255
+# Multicall3 (github.com/mds1/multicall3), same address on every EVM chain.
+# Verified on Ethereum mainnet at block 26,528,942: eth_getCode returns 3,808
+# bytes and aggregate3 answered the 510-call eMode bitmap scan.
+MULTICALL3_ADDRESS = "0xcA11bde05977b3631167028862bE2a173976CA11"
 ERC20_TRANSFER_TOPIC = (
     "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4d"
     "f523b3ef"
@@ -81,7 +96,14 @@ DEFAULT_RPC_ENDPOINTS = [
 ]
 
 # Function selectors (first 4 bytes of keccak256(signature))
-SEL_GET_EMODE_CATEGORY_DATA = "6c6f6ae1"  # getEModeCategoryData(uint8)
+SEL_GET_EMODE_CATEGORY_DATA = "6c6f6ae1"  # getEModeCategoryData(uint8) — V3.0/3.1, deprecated
+SEL_GET_EMODE_CATEGORY_COLLATERAL_CONFIG = "b286f467"  # getEModeCategoryCollateralConfig(uint8) — V3.2+
+SEL_GET_EMODE_CATEGORY_LABEL = "2083e183"  # getEModeCategoryLabel(uint8) — V3.2+
+SEL_GET_EMODE_CATEGORY_COLLATERAL_BITMAP = "b0771dba"  # getEModeCategoryCollateralBitmap(uint8) — V3.2+
+SEL_GET_EMODE_CATEGORY_BORROWABLE_BITMAP = "903a2c71"  # getEModeCategoryBorrowableBitmap(uint8) — V3.2+
+SEL_MULTICALL3_AGGREGATE3 = "82ad56cb"  # aggregate3((address,bool,bytes)[])
+SEL_GET_SOURCE_OF_ASSET = "92bf2be0"  # AaveOracle getSourceOfAsset(address)
+SEL_GET_MAX_YEARLY_GROWTH_RATE_PERCENT = "caa4cdcf"  # CAPO adapter getMaxYearlyGrowthRatePercent()
 SEL_GET_RESERVE_CONFIGURATION_DATA = "3e150141"  # getReserveConfigurationData(address)
 SEL_GET_INTEREST_RATE_STRATEGY_ADDRESS = "6744362a"  # getInterestRateStrategyAddress(address)
 SEL_GET_PRICE_ORACLE = "fca513a8"  # getPriceOracle()
@@ -134,11 +156,12 @@ class FetchedData:
     ltv: float = 0.93
     liquidation_threshold: float = 0.95
     liquidation_bonus: float = 0.01
-    base_rate: float = 0.0
-    slope1: float = 0.027
-    slope2: float = 0.80
-    optimal_utilization: float = 0.90
-    reserve_factor: float = 0.15
+    # Rate-curve fallbacks share the cited defaults in config.params.WETHRateParams.
+    base_rate: float = WETHRateParams.base_rate
+    slope1: float = WETHRateParams.slope1
+    slope2: float = WETHRateParams.slope2
+    optimal_utilization: float = WETHRateParams.optimal_utilization
+    reserve_factor: float = WETHRateParams.reserve_factor
     current_weth_utilization: float = 0.78
     weth_total_supply: float = 3_200_000.0
     weth_total_borrows: float = 2_496_000.0
@@ -150,12 +173,17 @@ class FetchedData:
     staking_apy: float = 0.025
     staking_apy_metadata: dict[str, Any] = field(default_factory=dict)
     steth_supply_apy: float = 0.001
+    # Aave wstETH CAPO oracle adapter: maximum yearly growth of the ratio
+    capo_max_growth_annual: float = DEFAULT_CAPO_MAX_GROWTH_ANNUAL
+    wsteth_capo_adapter: str = ""
 
     # Market
     steth_eth_price: float = 1.0
     eth_usd_price: float = 2500.0
     gas_price_gwei: float = DEFAULT_GAS_PRICE_GWEI
     aave_oracle_address: str = ""
+    # eMode category used for wstETH-collateral / WETH-debt risk parameters
+    emode_category: dict[str, Any] = field(default_factory=dict)
 
     # Curve pool
     curve_amp_factor: int = 50
@@ -513,7 +541,8 @@ def _rpc_json_request(endpoint: str, payload: dict,
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode())
     except (urllib.error.URLError, urllib.error.HTTPError, json.JSONDecodeError,
-            OSError, TimeoutError):
+            http.client.HTTPException, OSError, TimeoutError):
+        # http.client.HTTPException covers truncated bodies (IncompleteRead).
         return None
 
 
@@ -690,47 +719,363 @@ def _decode_emode_category_bps(result_hex: str | None) -> tuple[int, int, int] |
     return None
 
 
+MULTICALL_BATCH_SIZE = 128
+
+
+def _eth_call_many(calls: list[tuple[str, str]]) -> list[str | None]:
+    """
+    Execute many read-only calls through Multicall3 aggregate3.
+
+    Calls go out in batches of MULTICALL_BATCH_SIZE so each request and
+    response stays small. Every sub-call is sent with allowFailure=true, so a
+    reverting call yields None in its slot instead of failing the batch.
+    """
+    results: list[str | None] = []
+    for start in range(0, len(calls), MULTICALL_BATCH_SIZE):
+        results.extend(_eth_call_batch(calls[start:start + MULTICALL_BATCH_SIZE]))
+    return results
+
+
+def _eth_call_batch(calls: list[tuple[str, str]]) -> list[str | None]:
+    """
+    One Multicall3 aggregate3 eth_call for a batch of calls.
+
+    The batch goes to the JSON-RPC endpoints only (its calldata is too large
+    for the Etherscan GET proxy). If the multicall cannot be executed or
+    decoded, each call is sent separately via _eth_call, which keeps the
+    Etherscan fallback.
+    """
+    if not calls:
+        return []
+    encoded = abi_encode(
+        ["(address,bool,bytes)[]"],
+        [[(to, True, bytes.fromhex(call_data[2:])) for to, call_data in calls]],
+    )
+    multicall_data = "0x" + SEL_MULTICALL3_AGGREGATE3 + encoded.hex()
+    # Two passes over the endpoint list: public endpoints intermittently
+    # truncate large response bodies.
+    for _attempt in range(2):
+        raw = _rpc_eth_call(MULTICALL3_ADDRESS, multicall_data, timeout=30)
+        if not raw:
+            continue
+        try:
+            decoded = abi_decode(["(bool,bytes)[]"], bytes.fromhex(raw[2:]))[0]
+        except (DecodingError, ValueError):
+            continue
+        if len(decoded) == len(calls):
+            return [
+                "0x" + bytes(ret).hex() if success and ret else None
+                for success, ret in decoded
+            ]
+    print(
+        "  [WARN] Multicall3 aggregate3 failed; sending "
+        f"{len(calls)} eth_calls individually"
+    )
+    return [_eth_call(to, call_data) for to, call_data in calls]
+
+
+def _decode_reserve_configuration(config: int) -> dict[str, int]:
+    """Decode the Aave V3 ReserveConfiguration bitmap (ReserveConfiguration.sol)."""
+    return {
+        "ltv_bps": config & 0xFFFF,
+        "liquidation_threshold_bps": (config >> 16) & 0xFFFF,
+        "liquidation_bonus_bps": (config >> 32) & 0xFFFF,
+        # Aave V3.0/3.1 only: the asset's eMode category (bits 168-175).
+        # From V3.2 on, membership lives in per-category bitmaps instead.
+        "emode_category_legacy": (config >> 168) & 0xFF,
+    }
+
+
+def _fetch_reserve_config_and_id(asset_address: str) -> tuple[int, int] | None:
+    """
+    Read (configuration bitmap, reserve id) from Pool.getReserveData(asset).
+
+    Word 0 is the configuration bitmap and word 7 the reserve id in both the
+    V3.0/3.1 ReserveData and the V3.2+ ReserveDataLegacy layouts.
+    """
+    raw = _eth_call(
+        AAVE_V3_POOL,
+        "0x" + SEL_GET_RESERVE_DATA + _abi_encode_address(asset_address),
+    )
+    words = _decode_abi_words(raw)
+    if len(words) < 8 or words[0] == 0:
+        return None
+    return words[0], words[7]
+
+
+def _valid_emode_bps(ltv_bps: int, lt_bps: int, bonus_bps: int) -> bool:
+    """Sanity bounds for eMode / reserve risk parameters in basis points."""
+    return (
+        _valid_bps(ltv_bps, 1, 10000)
+        and _valid_bps(lt_bps, 1, 10000)
+        and _valid_bps(bonus_bps, 10000, 13000)
+    )
+
+
+def _emode_category_arg(category_id: int) -> str:
+    return _abi_encode_uint256(category_id)
+
+
+def _read_wsteth_weth_emode_categories_v32(
+    wsteth_id: int,
+    weth_id: int,
+) -> list[dict[str, Any]] | None:
+    """
+    Aave V3.2+: every eMode category with wstETH collateral and WETH borrowable.
+
+    Scans ids 1..255 with getEModeCategoryCollateralBitmap and
+    getEModeCategoryBorrowableBitmap (bit i = reserve id i), then reads
+    getEModeCategoryCollateralConfig and getEModeCategoryLabel for each
+    eligible category. Returns None if any membership read failed, because
+    an unread category could be the one the position uses.
+    """
+    category_ids = list(range(1, MAX_EMODE_CATEGORY_ID + 1))
+    bitmap_calls: list[tuple[str, str]] = []
+    for category_id in category_ids:
+        arg = _emode_category_arg(category_id)
+        bitmap_calls.append(
+            (AAVE_V3_POOL, "0x" + SEL_GET_EMODE_CATEGORY_COLLATERAL_BITMAP + arg)
+        )
+        bitmap_calls.append(
+            (AAVE_V3_POOL, "0x" + SEL_GET_EMODE_CATEGORY_BORROWABLE_BITMAP + arg)
+        )
+    bitmap_results = _eth_call_many(bitmap_calls)
+
+    eligible_ids: list[int] = []
+    for index, category_id in enumerate(category_ids):
+        collateral_bitmap = _decode_first_word(bitmap_results[2 * index])
+        borrowable_bitmap = _decode_first_word(bitmap_results[2 * index + 1])
+        if collateral_bitmap is None or borrowable_bitmap is None:
+            return None
+        if (collateral_bitmap >> wsteth_id) & 1 and (borrowable_bitmap >> weth_id) & 1:
+            eligible_ids.append(category_id)
+    if not eligible_ids:
+        return []
+
+    detail_calls: list[tuple[str, str]] = []
+    for category_id in eligible_ids:
+        arg = _emode_category_arg(category_id)
+        detail_calls.append(
+            (AAVE_V3_POOL, "0x" + SEL_GET_EMODE_CATEGORY_COLLATERAL_CONFIG + arg)
+        )
+        detail_calls.append((AAVE_V3_POOL, "0x" + SEL_GET_EMODE_CATEGORY_LABEL + arg))
+    detail_results = _eth_call_many(detail_calls)
+
+    categories: list[dict[str, Any]] = []
+    for index, category_id in enumerate(eligible_ids):
+        config_words = _decode_abi_words(detail_results[2 * index])
+        if len(config_words) < 3:
+            return None
+        ltv_bps, lt_bps, bonus_bps = (int(v) for v in config_words[:3])
+        if not _valid_emode_bps(ltv_bps, lt_bps, bonus_bps):
+            return None
+        label = ""
+        label_raw = detail_results[2 * index + 1]
+        if label_raw:
+            try:
+                label = str(abi_decode(["string"], bytes.fromhex(label_raw[2:]))[0])
+            except (DecodingError, ValueError):
+                label = ""
+        categories.append(
+            {
+                "id": category_id,
+                "label": label,
+                "ltv_bps": ltv_bps,
+                "liquidation_threshold_bps": lt_bps,
+                "liquidation_bonus_bps": bonus_bps,
+                "source": (
+                    f"Aave V3 Pool getEModeCategoryCollateralConfig({category_id})"
+                ),
+            }
+        )
+    return categories
+
+
+def _read_wsteth_weth_emode_categories_legacy(
+    wsteth_config: int,
+    weth_config: int,
+) -> list[dict[str, Any]] | None:
+    """
+    Aave V3.0/3.1: an asset belongs to the eMode category stored in bits
+    168-175 of its own configuration, and a category's parameters come from
+    getEModeCategoryData(uint8). wstETH collateral and WETH debt share an
+    eMode only if both reserves carry the same non-zero category.
+    """
+    wsteth_category = _decode_reserve_configuration(wsteth_config)["emode_category_legacy"]
+    weth_category = _decode_reserve_configuration(weth_config)["emode_category_legacy"]
+    if wsteth_category == 0 or wsteth_category != weth_category:
+        return []
+    raw = _eth_call(
+        AAVE_V3_POOL,
+        "0x" + SEL_GET_EMODE_CATEGORY_DATA + _emode_category_arg(wsteth_category),
+    )
+    decoded = _decode_emode_category_bps(raw)
+    if decoded is None:
+        return None
+    ltv_bps, lt_bps, bonus_bps = decoded
+    return [
+        {
+            "id": int(wsteth_category),
+            "label": "",
+            "ltv_bps": ltv_bps,
+            "liquidation_threshold_bps": lt_bps,
+            "liquidation_bonus_bps": bonus_bps,
+            "source": f"Aave V3 Pool getEModeCategoryData({wsteth_category})",
+        }
+    ]
+
+
+def _resolve_wsteth_weth_emode() -> dict[str, Any] | None:
+    """
+    Resolve the risk parameters of a wstETH-collateral / WETH-debt loop.
+
+    Returns a dict describing the eMode category the loop uses (id 0 =
+    reserve-level wstETH parameters when no category admits the pair), or
+    None when membership could not be read on-chain. A position can enter
+    any eligible category; the one with the highest liquidation threshold
+    (then LTV, then lowest id) is chosen, which is what a leveraged loop
+    selects. All eligible ids are reported so the choice is auditable.
+    """
+    wsteth_reserve = _fetch_reserve_config_and_id(WSTETH_ADDRESS)
+    weth_reserve = _fetch_reserve_config_and_id(WETH_ADDRESS)
+    if wsteth_reserve is None or weth_reserve is None:
+        return None
+    wsteth_config, wsteth_id = wsteth_reserve
+    weth_config, weth_id = weth_reserve
+
+    # The V3.2+ bitmap getters revert on V3.0/3.1 pools.
+    probe = _eth_call(
+        AAVE_V3_POOL,
+        "0x" + SEL_GET_EMODE_CATEGORY_COLLATERAL_BITMAP + _emode_category_arg(1),
+    )
+    if _decode_first_word(probe) is not None:
+        membership_source = (
+            "Aave V3 Pool getEModeCategoryCollateralBitmap/"
+            f"getEModeCategoryBorrowableBitmap(1..{MAX_EMODE_CATEGORY_ID}) "
+            f"(wstETH reserve id {wsteth_id} collateral, WETH reserve id "
+            f"{weth_id} borrowable)"
+        )
+        eligible = _read_wsteth_weth_emode_categories_v32(wsteth_id, weth_id)
+    else:
+        membership_source = (
+            "Aave V3 Pool getReserveData(wstETH/WETH) configuration bits "
+            "168-175 (V3.0/3.1 eMode membership)"
+        )
+        eligible = _read_wsteth_weth_emode_categories_legacy(wsteth_config, weth_config)
+    if eligible is None:
+        return None
+
+    if eligible:
+        chosen = max(
+            eligible,
+            key=lambda c: (
+                c["liquidation_threshold_bps"],
+                c["ltv_bps"],
+                -c["id"],
+            ),
+        )
+        resolved = dict(chosen)
+    else:
+        reserve = _decode_reserve_configuration(wsteth_config)
+        if not _valid_emode_bps(
+            reserve["ltv_bps"],
+            reserve["liquidation_threshold_bps"],
+            reserve["liquidation_bonus_bps"],
+        ):
+            return None
+        resolved = {
+            "id": 0,
+            "label": "no eMode (reserve-level wstETH parameters)",
+            "ltv_bps": reserve["ltv_bps"],
+            "liquidation_threshold_bps": reserve["liquidation_threshold_bps"],
+            "liquidation_bonus_bps": reserve["liquidation_bonus_bps"],
+            "source": "Aave V3 Pool getReserveData(wstETH) configuration (eMode 0)",
+        }
+    resolved["eligible_ids"] = [int(c["id"]) for c in eligible]
+    resolved["eligible_categories"] = [
+        {
+            "id": int(c["id"]),
+            "label": c["label"],
+            "ltv": round(c["ltv_bps"] / 10_000.0, 4),
+            "liquidation_threshold": round(c["liquidation_threshold_bps"] / 10_000.0, 4),
+            "liquidation_bonus": round((c["liquidation_bonus_bps"] - 10_000) / 10_000.0, 6),
+        }
+        for c in eligible
+    ]
+    resolved["membership_source"] = membership_source
+    return resolved
+
+
 def _fetch_aave_onchain_pool_params(data: FetchedData) -> bool:
     """
     Fetch live Aave V3 pool parameters from on-chain contracts via Etherscan.
 
     Covers:
-    - eMode LTV / liquidation threshold / liquidation bonus
+    - LTV / liquidation threshold / liquidation bonus of the eMode category a
+      wstETH-collateral / WETH-debt loop uses (wstETH reserve-level values
+      when no category admits the pair)
     - WETH reserve factor
     - WETH interest rate strategy parameters (base, slopes, kink)
     - Oracle contract address
+
+    If eMode membership cannot be read, LTV / LT / bonus are left unlogged so
+    strict mode fails instead of using another reserve's parameters.
     """
     fetched_any = False
-    emode_loaded = False
 
-    # eMode category (ETH-correlated): ltv, liquidationThreshold, liquidationBonus
-    emode_call = "0x" + SEL_GET_EMODE_CATEGORY_DATA + _abi_encode_uint256(
-        ETH_CORRELATED_EMODE_CATEGORY
-    )
-    emode_raw = _eth_call(AAVE_V3_POOL, emode_call)
-    emode_bps = _decode_emode_category_bps(emode_raw)
-    if emode_bps is not None:
-        ltv_bps, lt_bps, bonus_bps = emode_bps
-        data.ltv = round(ltv_bps / 10_000.0, 4)
-        data.liquidation_threshold = round(lt_bps / 10_000.0, 4)
-        data.liquidation_bonus = round((bonus_bps - 10_000) / 10_000.0, 6)
-        data.log_param(
-            "ltv",
-            data.ltv,
-            "Aave V3 Pool getEModeCategoryData(1)",
+    emode = _resolve_wsteth_weth_emode()
+    if emode is None:
+        print(
+            "  [WARN] Could not read Aave eMode membership for wstETH/WETH; "
+            "LTV / liquidation threshold / bonus not refreshed"
         )
-        data.log_param(
-            "liquidation_threshold",
-            data.liquidation_threshold,
-            "Aave V3 Pool getEModeCategoryData(1)",
+    else:
+        data.ltv = round(emode["ltv_bps"] / 10_000.0, 4)
+        data.liquidation_threshold = round(
+            emode["liquidation_threshold_bps"] / 10_000.0, 4
         )
-        data.log_param(
-            "liquidation_bonus",
-            data.liquidation_bonus,
-            "Aave V3 Pool getEModeCategoryData(1)",
+        data.liquidation_bonus = round(
+            (emode["liquidation_bonus_bps"] - 10_000) / 10_000.0, 6
         )
+        for name in ("ltv", "liquidation_threshold", "liquidation_bonus"):
+            data.log_param(name, getattr(data, name), emode["source"])
+        data.log_param(
+            "emode_category_id",
+            emode["id"],
+            (
+                f"{emode['membership_source']}; eligible ids "
+                f"{emode['eligible_ids']}"
+            ),
+        )
+        data.emode_category = {
+            "id": int(emode["id"]),
+            "label": emode["label"],
+            "ltv": data.ltv,
+            "liquidation_threshold": data.liquidation_threshold,
+            "liquidation_bonus": data.liquidation_bonus,
+            "source": emode["source"],
+            "membership_source": emode["membership_source"],
+            "eligible_categories": emode["eligible_categories"],
+            "fetched_at": datetime.now(timezone.utc).isoformat(),
+        }
+        if emode["id"] == 0:
+            print(
+                "  [WARN] No Aave eMode category lists wstETH as collateral and "
+                "WETH as borrowable; using reserve-level wstETH parameters"
+            )
+        else:
+            distinct = {
+                (c["ltv"], c["liquidation_threshold"], c["liquidation_bonus"])
+                for c in emode["eligible_categories"]
+            }
+            if len(distinct) > 1:
+                print(
+                    "  [WARN] eMode categories "
+                    f"{emode['eligible_ids']} admit wstETH/WETH with different "
+                    f"parameters; using category {emode['id']} (highest "
+                    "liquidation threshold)"
+                )
         fetched_any = True
-        emode_loaded = True
 
     # Global price oracle address from addresses provider.
     oracle_raw = _eth_call(
@@ -756,51 +1101,15 @@ def _fetch_aave_onchain_pool_params(data: FetchedData) -> bool:
     reserve_cfg_raw = _eth_call(AAVE_V3_POOL_DATA_PROVIDER, reserve_cfg_call)
     reserve_words = _decode_abi_words(reserve_cfg_raw)
     if len(reserve_words) >= 5:
-        # V3 layout is typically: decimals, ltv, lt, bonus, reserveFactor, ...
-        if reserve_words[0] <= 36:
-            ltv_bps = reserve_words[1]
-            lt_bps = reserve_words[2]
-            bonus_bps = reserve_words[3]
-            reserve_factor_bps = reserve_words[4]
-        else:
-            # Fallback for alternate layout.
-            ltv_bps = reserve_words[0]
-            lt_bps = reserve_words[1]
-            bonus_bps = reserve_words[2]
-            reserve_factor_bps = reserve_words[4]
-
+        # Layout: decimals, ltv, lt, bonus, reserveFactor, ... The WETH
+        # reserve's own LTV / LT / bonus are not used: WETH is the debt asset,
+        # and collateral risk comes from the wstETH eMode resolution above.
+        reserve_factor_bps = reserve_words[4]
         if _valid_bps(reserve_factor_bps, 0, 10000):
             data.reserve_factor = round(reserve_factor_bps / 10_000.0, 6)
             data.log_param(
                 "reserve_factor",
                 data.reserve_factor,
-                "Aave V3 PoolDataProvider getReserveConfigurationData(WETH)",
-            )
-            fetched_any = True
-
-        # If eMode fetch failed, fallback to reserve-level LTV/LT/bonus.
-        if (
-            not emode_loaded
-            and _valid_bps(ltv_bps, 1, 10000)
-            and _valid_bps(lt_bps, 1, 10000)
-            and _valid_bps(bonus_bps, 10000, 13000)
-        ):
-            data.ltv = round(ltv_bps / 10_000.0, 4)
-            data.liquidation_threshold = round(lt_bps / 10_000.0, 4)
-            data.liquidation_bonus = round((bonus_bps - 10_000) / 10_000.0, 6)
-            data.log_param(
-                "ltv",
-                data.ltv,
-                "Aave V3 PoolDataProvider getReserveConfigurationData(WETH)",
-            )
-            data.log_param(
-                "liquidation_threshold",
-                data.liquidation_threshold,
-                "Aave V3 PoolDataProvider getReserveConfigurationData(WETH)",
-            )
-            data.log_param(
-                "liquidation_bonus",
-                data.liquidation_bonus,
                 "Aave V3 PoolDataProvider getReserveConfigurationData(WETH)",
             )
             fetched_any = True
@@ -1236,6 +1545,51 @@ def fetch_wsteth_exchange_rate(data: FetchedData) -> bool:
     return False
 
 
+def fetch_wsteth_capo_params(data: FetchedData) -> bool:
+    """
+    Fetch the maximum yearly growth rate of Aave's wstETH CAPO oracle adapter.
+
+    Path: PoolAddressesProvider.getPriceOracle() -> AaveOracle
+    .getSourceOfAsset(wstETH) -> adapter.getMaxYearlyGrowthRatePercent().
+    The getter returns percent with two decimals (880 = 8.80 %/yr).
+    """
+    oracle_addr = _decode_address_word(
+        _eth_call(AAVE_V3_ADDRESSES_PROVIDER, "0x" + SEL_GET_PRICE_ORACLE)
+    )
+    if not oracle_addr or int(oracle_addr, 16) == 0:
+        return False
+    adapter_addr = _decode_address_word(
+        _eth_call(
+            oracle_addr,
+            "0x" + SEL_GET_SOURCE_OF_ASSET + _abi_encode_address(WSTETH_ADDRESS),
+        )
+    )
+    if not adapter_addr or int(adapter_addr, 16) == 0:
+        return False
+    growth_raw = _decode_first_word(
+        _eth_call(adapter_addr, "0x" + SEL_GET_MAX_YEARLY_GROWTH_RATE_PERCENT)
+    )
+    if growth_raw is None:
+        return False
+    growth = growth_raw / 10_000.0
+    if not 0.0 < growth < 1.0:
+        return False
+
+    data.capo_max_growth_annual = round(float(growth), 6)
+    data.wsteth_capo_adapter = adapter_addr
+    data.log_param(
+        "wsteth_capo_adapter",
+        adapter_addr,
+        f"Aave V3 AaveOracle {oracle_addr} getSourceOfAsset(wstETH)",
+    )
+    data.log_param(
+        "capo_max_growth_annual",
+        data.capo_max_growth_annual,
+        f"Aave wstETH CAPO adapter {adapter_addr} getMaxYearlyGrowthRatePercent()",
+    )
+    return True
+
+
 def fetch_weth_adv_onchain(
     data: FetchedData,
     *,
@@ -1579,6 +1933,9 @@ def _save_cache(data: FetchedData) -> None:
         "eth_usd_price": data.eth_usd_price,
         "gas_price_gwei": data.gas_price_gwei,
         "aave_oracle_address": data.aave_oracle_address,
+        "emode_category": data.emode_category,
+        "capo_max_growth_annual": data.capo_max_growth_annual,
+        "wsteth_capo_adapter": data.wsteth_capo_adapter,
         "curve_amp_factor": data.curve_amp_factor,
         "curve_pool_depth_eth": data.curve_pool_depth_eth,
         "eth_price_history": data.eth_price_history,
@@ -1868,6 +2225,7 @@ def fetch_all(
         ("WETH ADV (on-chain)", fetch_weth_adv_onchain),
         ("ETH gas price", fetch_eth_gas_price),
         ("wstETH exchange rate", fetch_wsteth_exchange_rate),
+        ("wstETH CAPO oracle params", fetch_wsteth_capo_params),
         ("stETH/ETH market price", fetch_steth_eth_price),
         ("WETH borrow APY history", fetch_weth_borrow_apy_history),
         ("stETH supply APY", fetch_steth_supply_apy),

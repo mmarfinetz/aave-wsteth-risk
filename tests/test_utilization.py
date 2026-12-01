@@ -4,6 +4,7 @@ import numpy as np
 
 from models.utilization_model import UtilizationModel
 from models.rate_forecast import RateForecast
+from config.params import WETHRateParams
 from models.aave_model import InterestRateModel
 
 
@@ -68,7 +69,13 @@ class TestUtilizationModel:
         July 2025 stress: utilization spiked → rates hit ~18%.
         We simulate high-utilization paths and verify rates can reach this level.
         """
-        rate_model = InterestRateModel()
+        # WETH curve in force during the July 2025 spike: strategy
+        # getOptimalUsageRatio / getVariableRateSlope1 / getVariableRateSlope2
+        # (WETH) = 0.90 / 0.027 / 0.80 at block 22,930,655 (2025-07-16).
+        rate_model = InterestRateModel(WETHRateParams(
+            base_rate=0.0, slope1=0.027, slope2=0.80,
+            optimal_utilization=0.90, reserve_factor=0.15,
+        ))
         # At 95% utilization: R = 0.027 + 0.80*(0.05/0.10) = 0.427 (42.7%)
         # At 92% utilization: R = 0.027 + 0.80*(0.02/0.10) = 0.187 (18.7%)
         rate_at_92 = float(rate_model.borrow_rate(0.92))
