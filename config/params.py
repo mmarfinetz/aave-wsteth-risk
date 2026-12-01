@@ -29,16 +29,32 @@ STAKING_APY_SHORT_HORIZON_DEFAULT = STAKING_APY_METHOD_TRAILING_7D_AVG
 STAKING_APY_LONG_HORIZON_DEFAULT = STAKING_APY_METHOD_LATEST
 DEFAULT_STAKING_APY_LOOKBACK_DAYS = 7
 
+# Maximum yearly growth of the wstETH/stETH ratio accepted by Aave's wstETH
+# CAPO oracle adapter. Fallback only: data.fetcher.fetch_wsteth_capo_params
+# reads the live value and load_params passes it to the simulation.
+# Source: AaveOracle 0x54586be62e3c3580375ae3723c145253060ca0c2
+#   getSourceOfAsset(wstETH) = 0xe1d97bf61901b075e9626c8a2340a7de385861ef,
+#   getMaxYearlyGrowthRatePercent() = 880 (8.80 %/yr),
+#   Ethereum mainnet block 26,528,942 (2026-11-30 15:18:47 UTC).
+#   It was 968 (9.68 %/yr) at blocks 20,460,558 (2024-08-05),
+#   22,930,655 (2025-07-16) and 23,549,973 (2025-10-10).
+DEFAULT_CAPO_MAX_GROWTH_ANNUAL = 0.088
+
 
 @dataclass(frozen=True)
 class AaveEModeParams:
-    """Aave V3 Ethereum mainnet — ETH-correlated eMode parameters."""
+    """Aave V3 Ethereum mainnet — wstETH/WETH eMode parameters."""
     ltv: float = 0.93
-    # Source: Aave V3 ETH-correlated eMode configuration
+    # Source: Aave V3 Pool 0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2
+    # getEModeCategoryCollateralConfig(1) = (9300, 9500, 10100), block
+    # 26,528,942. Categories 1 "ETH correlated" and 3
+    # "rsETH_wstETH_weETH_cbETH__WETH_ETHx" both list wstETH as collateral and
+    # WETH as borrowable at these values. Live values: data.fetcher
+    # _resolve_wsteth_weth_emode.
     liquidation_threshold: float = 0.95
-    # Source: Aave governance
+    # Source: same call, liquidationThreshold = 9500
     liquidation_bonus: float = 0.01
-    # Source: Aave governance (Proposal 311)
+    # Source: same call, liquidationBonus = 10100 (1% over par)
     close_factor_normal: float = 0.50
     # Source: Aave V3.3 — applies when HF > 0.95
     close_factor_full: float = 1.00
@@ -47,17 +63,28 @@ class AaveEModeParams:
 
 @dataclass(frozen=True)
 class WETHRateParams:
-    """Aave V3 WETH interest rate strategy (DefaultReserveInterestRateStrategyV2)."""
+    """Aave V3 WETH interest rate strategy (DefaultReserveInterestRateStrategyV2).
+
+    Fallbacks only: the live curve is read on-chain by data.fetcher.
+    Source for the curve: WETH strategy
+    0x9ec6f08190dea04a54f8afc53db96134e5e3fdfb (Pool getReserveData(WETH)
+    word 11) getInterestRateData(WETH) = (optimalUsageRatio 0.92,
+    baseVariableBorrowRate 0, variableRateSlope1 0.021, variableRateSlope2
+    0.06) in RAY, Ethereum mainnet block 26,528,942 (2026-11-30). The curve
+    was 0.90 / 0.027 / 0.80 at blocks 20,460,558 (2024-08-05) and
+    22,930,655 (2025-07-16), and 0.92 / 0.026 / 0.08 at block 23,549,973
+    (2025-10-10).
+    """
     base_rate: float = 0.0
-    # Source: DefaultReserveInterestRateStrategyV2 contract
-    slope1: float = 0.027
-    # Source: Risk Stewards governance update (2.70%)
-    slope2: float = 0.80
-    # Source: Aave V3 rate strategy (80%)
-    optimal_utilization: float = 0.90
-    # Source: Aave V3 rate strategy
+    # Source: getInterestRateData(WETH).baseVariableBorrowRate = 0, block 26,528,942
+    slope1: float = 0.021
+    # Source: getInterestRateData(WETH).variableRateSlope1 = 0.021e27, block 26,528,942
+    slope2: float = 0.06
+    # Source: getInterestRateData(WETH).variableRateSlope2 = 0.06e27, block 26,528,942
+    optimal_utilization: float = 0.92
+    # Source: getInterestRateData(WETH).optimalUsageRatio = 0.92e27, block 26,528,942
     reserve_factor: float = 0.15
-    # Source: Aave governance (current 15%, proposed → 20%)
+    # Source: Pool getReserveData(WETH) configuration bits 64-79 = 1500, block 26,528,942
 
 
 @dataclass(frozen=True)
@@ -1056,6 +1083,29 @@ def load_params(
             isinstance(entry, dict) and entry.get("name") == "adv_weth"
             for entry in getattr(fetched, "params_log", [])
         )
+        capo_has_provenance = any(
+            isinstance(entry, dict) and entry.get("name") == "capo_max_growth_annual"
+            for entry in getattr(fetched, "params_log", [])
+        )
+        resolved_capo_max_growth = _clean_series(
+            [getattr(fetched, "capo_max_growth_annual", DEFAULT_CAPO_MAX_GROWTH_ANNUAL)],
+            min_points=1,
+        )
+        if (
+            resolved_capo_max_growth.size == 0
+            or not 0.0 < resolved_capo_max_growth[0] < 1.0
+            or not capo_has_provenance
+        ):
+            print(
+                "  [WARN] Missing on-chain wstETH CAPO max-growth provenance — "
+                f"using fallback {DEFAULT_CAPO_MAX_GROWTH_ANNUAL:.2%}/yr "
+                "(config.params DEFAULT_CAPO_MAX_GROWTH_ANNUAL, read at block "
+                "26,528,942)"
+            )
+            capo_max_growth_annual = DEFAULT_CAPO_MAX_GROWTH_ANNUAL
+        else:
+            capo_max_growth_annual = float(resolved_capo_max_growth[0])
+
         default_adv_weth = float(WETHExecutionParams.adv_weth)
         fetched_adv_weth = _clean_series(
             [getattr(fetched, "adv_weth", default_adv_weth)],
@@ -1088,6 +1138,8 @@ def load_params(
             "weth_total_supply": fetched.weth_total_supply,
             "weth_total_borrows": fetched.weth_total_borrows,
             "aave_oracle_address": fetched.aave_oracle_address,
+            "emode_category": dict(getattr(fetched, "emode_category", {}) or {}),
+            "capo_max_growth_annual": capo_max_growth_annual,
             "volatility": VolatilityParams(),
             "depeg": depeg_params,
             "utilization": utilization_params,

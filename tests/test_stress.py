@@ -199,7 +199,7 @@ class TestStressTests:
         result = self.engine.run_scenario(scenario)
         baseline_result = self.engine.run_scenario(baseline)
         assert 0.85 <= result.steth_depeg_realized <= 1.0
-        assert result.borrow_rate_peak > 0.02
+        assert result.borrow_rate_peak > baseline_result.borrow_rate_peak
         assert result.pnl_30d <= baseline_result.pnl_30d
 
     def test_hypothetical_utilization_spikes_above_baseline(self):

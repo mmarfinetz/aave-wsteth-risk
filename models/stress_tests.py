@@ -18,7 +18,13 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from config.params import CURVE_POOL, DEFAULT_GAS_PRICE_GWEI, EMODE, MARKET
+from config.params import (
+    CURVE_POOL,
+    DEFAULT_CAPO_MAX_GROWTH_ANNUAL,
+    DEFAULT_GAS_PRICE_GWEI,
+    EMODE,
+    MARKET,
+)
 from config.time_grid import build_simulation_grid
 from models.aave_model import InterestRateModel
 from models.position_model import LoopedPosition
@@ -803,7 +809,11 @@ class StressTestEngine:
             staking_yield=float(self.position.staking_apy),
             slashing_probability=model_slash_prob,
             slashing_severity=slash_severity,
-            capo_max_growth=float(self.market_state.get("capo_max_growth_annual", 0.0968)),
+            capo_max_growth=float(
+                self.market_state.get(
+                    "capo_max_growth_annual", DEFAULT_CAPO_MAX_GROWTH_ANNUAL
+                )
+            ),
             dt=dt,
             n_steps=n_steps,
             n_paths=1,
